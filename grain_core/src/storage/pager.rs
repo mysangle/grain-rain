@@ -4,14 +4,14 @@ use crate::{
     io_yield_one, return_if_io,
     error::GrainError,
     storage::{
-        btree::offset::BTREE_PAGE_TYPE,
         buffer_pool::BufferPool,
         database::DatabaseStorage,
         page_cache::{PageCache, PageCacheKey},
         sqlite3_ondisk::{
             self,
             begin_write_btree_page,
-            DatabaseHeader, PageContent, PageSize, PageType,
+            DatabaseHeader, OverflowCell, PageSize, PageType,
+            CELL_PTR_SIZE_BYTES, INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
         },
         wal::Wal,
     },
@@ -29,7 +29,17 @@ use std::{
         Arc,
     },
 };
-use super::{btree::btree_init_page, page_cache::CacheError};
+use super::{
+    btree::{
+        btree_init_page,
+        offset::{
+            BTREE_CELL_CONTENT_AREA, BTREE_CELL_COUNT, BTREE_FIRST_FREEBLOCK, BTREE_FRAGMENTED_BYTES_COUNT,
+            BTREE_PAGE_TYPE, BTREE_RIGHTMOST_PTR,
+        },
+    },
+    page_cache::CacheError,
+    sqlite3_ondisk::{read_btree_cell, read_u32, BTreeCell},
+};
 
 const RESERVED_SPACE_NOT_SET: u16 = u16::MAX;
 
@@ -93,8 +103,8 @@ impl HeaderRef {
 
     pub fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
-        let content: &PageContent = self.0.get_contents();
-        bytemuck::from_bytes::<DatabaseHeader>(&content.buffer.as_slice()[0..DatabaseHeader::SIZE])
+        let content = self.0.get_contents();
+        bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
     }
 }
 
@@ -121,10 +131,11 @@ impl Page {
         Self {
             inner: UnsafeCell::new(PageInner {
                 flags: AtomicUsize::new(0),
-                contents: None,
                 id: id as usize,
                 pin_count: AtomicUsize::new(0),
                 wal_tag: AtomicU64::new(TAG_UNSET),
+                buffer: None,
+                overflow_cells: Vec::new(),
             }),
         }
     }
@@ -133,8 +144,14 @@ impl Page {
         unsafe { &mut *self.inner.get() }
     }
 
-    pub fn get_contents(&self) -> &mut PageContent {
-        self.get().contents.as_mut().unwrap()
+    pub fn get_contents(&self) -> &mut PageInner {
+        let inner = self.get();
+        debug_assert!(
+            inner.buffer.is_some(),
+            "page {} buffer not loaded",
+            inner.id
+        );
+        inner
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -236,7 +253,6 @@ impl Page {
 pub struct PageInner {
     // 페이지의 상태 플래그
     pub flags: AtomicUsize,
-    pub contents: Option<PageContent>,
     // page id
     pub id: usize,
     // 페이지가 고정(pinned)된 횟수를 추적.
@@ -244,6 +260,173 @@ pub struct PageInner {
     pub pin_count: AtomicUsize,
     // 이 페이지가 로드된 WAL frame number. DB 파일에서 로드되었으면 0
     pub wal_tag: AtomicU64,
+    /// The actual page data buffer. None if not loaded.
+    pub buffer: Option<Arc<Buffer>>,
+    /// Overflow cells during btree operations
+    pub overflow_cells: Vec<OverflowCell>,
+}
+
+impl PageInner {
+    /// Creates a new PageInner from an Arc<Buffer>.
+    pub fn new(buffer: Arc<Buffer>) -> Self {
+        Self {
+            flags: AtomicUsize::new(0),
+            id: 0,
+            pin_count: AtomicUsize::new(0),
+            wal_tag: AtomicU64::new(TAG_UNSET),
+            buffer: Some(buffer),
+            overflow_cells: Vec::new(),
+        }
+    }
+
+    pub fn page_type(&self) -> PageType {
+        self.read_u8(BTREE_PAGE_TYPE).try_into().unwrap()
+    }
+
+    /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn read_u8(&self, pos: usize) -> u8 {
+        let buf = self.as_ptr();
+        buf[self.offset() + pos]
+    }
+
+    /// Read a u16 from the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn read_u16(&self, pos: usize) -> u16 {
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        u16::from_be_bytes([buf[offset + pos], buf[offset + pos + 1]])
+    }
+
+    /// Read a u32 from the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn read_u32(&self, pos: usize) -> u32 {
+        let buf = self.as_ptr();
+        read_u32(buf, self.offset() + pos)
+    }
+
+    pub fn write_page_type(&self, value: u8) {
+        self.write_u8(BTREE_PAGE_TYPE, value);
+    }
+
+    pub fn write_first_freeblock(&self, value: u16) {
+        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
+    }
+
+    pub fn write_cell_count(&self, value: u16) {
+        self.write_u16(BTREE_CELL_COUNT, value);
+    }
+
+    pub fn write_cell_content_area(&self, value: usize) {
+        debug_assert!(value <= PageSize::MAX as usize);
+        let value = value as u16; // deliberate cast to u16 because 0 is interpreted as 65536
+        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
+    }
+
+    pub fn write_fragmented_bytes_count(&self, value: u8) {
+        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
+    }
+
+    pub fn write_rightmost_ptr(&self, value: u32) {
+        self.write_u32(BTREE_RIGHTMOST_PTR, value);
+    }
+
+    /// Write a u8 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn write_u8(&self, pos: usize, value: u8) {
+        tracing::trace!("write_u8(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        buf[self.offset() + pos] = value;
+    }
+
+    /// Write a u16 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn write_u16(&self, pos: usize, value: u16) {
+        tracing::trace!("write_u16(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 2].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Write a u32 to the page content at the given offset, taking account the possible db header on page 1.
+    #[inline]
+    fn write_u32(&self, pos: usize, value: u32) {
+        tracing::trace!("write_u32(pos={}, value={})", pos, value);
+        let buf = self.as_ptr();
+        let offset = self.offset();
+        buf[offset + pos..offset + pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Get the page buffer as a mutable slice. Panics if buffer not loaded.
+    #[inline]
+    pub fn as_ptr(&self) -> &mut [u8] {
+        self.buffer
+            .as_ref()
+            .expect("buffer not loaded")
+            .as_mut_slice()
+    }
+
+    /// The position where page content starts. It's 100 for page 1 (database file header is 100 bytes),
+    /// 0 for all other pages.
+    #[inline]
+    pub fn offset(&self) -> usize {
+        if self.id == 1 {
+            DatabaseHeader::SIZE
+        } else {
+            0
+        }
+    }
+
+    pub fn write_database_header(&self, header: &DatabaseHeader) {
+        let buf = self.as_ptr();
+        buf[0..DatabaseHeader::SIZE].copy_from_slice(bytemuck::bytes_of(header));
+    }
+
+    /// The number of cells on the page.
+    pub fn cell_count(&self) -> usize {
+        self.read_u16(BTREE_CELL_COUNT) as usize
+    }
+
+    pub fn cell_get(&self, idx: usize, usable_size: usize) -> Result<BTreeCell> {
+        tracing::trace!("cell_get(idx={})", idx);
+        let buf = self.as_ptr();
+
+        let ncells = self.cell_count();
+        assert!(
+            idx < ncells,
+            "cell_get: idx out of bounds: idx={idx}, ncells={ncells}"
+        );
+        let cell_pointer_array_start = self.header_size();
+        let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
+        let cell_pointer = self.read_u16(cell_pointer) as usize;
+
+        // SAFETY: this buffer is valid as long as the page is alive. We could store the page in the cell and do some lifetime magic
+        // but that is extra memory for no reason at all. Just be careful like in the old times :).
+        let static_buf: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) };
+        read_btree_cell(static_buf, self, cell_pointer, usable_size)
+    }
+
+    /// The size of the page header in bytes.
+    /// 8 bytes for leaf pages, 12 bytes for interior pages (due to storing rightmost child pointer)
+    pub fn header_size(&self) -> usize {
+        let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
+        (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
+            + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        self.read_u8(BTREE_PAGE_TYPE) > PageType::TableInterior as u8
+    }
+
+    #[inline]
+    pub fn rightmost_pointer(&self) -> Option<u32> {
+        match self.page_type() {
+            PageType::IndexInterior | PageType::TableInterior => {
+                Some(self.read_u32(BTREE_RIGHTMOST_PTR))
+            }
+            PageType::IndexLeaf | PageType::TableLeaf => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -584,6 +767,7 @@ impl Pager {
             );
             return Ok((page.clone(), None));
         }
+        // 패이지가 캐시되어 있지 않으면 가져온 후 캐시에 넣는다.
         let (page, c) = self.read_page_no_cache(page_idx, None, false)?;
         assert!(
             page_idx as usize == page.get().id,
@@ -686,11 +870,10 @@ pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>, offset: us
     let page = Arc::new(Page::new(page_id));
     {
         let buffer = buffer_pool.get_page();
-        let buffer = Arc::new(buffer);
-
+        let inner = page.get();
+        inner.buffer = Some(Arc::new(buffer));
         page.set_loaded();
         page.clear_wal_tag();
-        page.get().contents = Some(PageContent::new(offset, buffer));
     }
     page
 }
@@ -700,17 +883,16 @@ pub fn default_page1() -> PageRef {
     let default_header = DatabaseHeader::default();
     let page = Arc::new(Page::new(DatabaseHeader::PAGE_ID as i64));
 
-    let contents = PageContent::new(
-        0,
-        Arc::new(Buffer::new_temporary(
-            default_header.page_size.get() as usize
-        )),
-    );
+    {
+        let inner = page.get();
+        inner.buffer = Some(Arc::new(Buffer::new_temporary(
+            default_header.page_size.get() as usize,
+        )));
+    }
 
-    contents.write_database_header(&default_header);
+    page.get_contents().write_database_header(&default_header);
     page.set_loaded();
     page.clear_wal_tag();
-    page.get().contents.replace(contents);
 
     btree_init_page(
         &page,

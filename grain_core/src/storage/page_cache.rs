@@ -241,7 +241,7 @@ impl PageCache {
 
         if clean_page {
             page.clear_loaded();
-            let _ = page.get().contents.take();
+            let _ = page.get().buffer.take();
         }
 
         self.map.remove(&key);
@@ -309,7 +309,7 @@ impl PageCache {
         for &entry_ptr in self.map.values() {
             let entry = unsafe { &*entry_ptr };
             entry.page.clear_loaded();
-            let _ = entry.page.get().contents.take();
+            let _ = entry.page.get().buffer.take();
         }
 
         self.map.clear();
@@ -373,7 +373,7 @@ impl PageCache {
 
                 // Clean the page
                 page.clear_loaded();
-                let _ = page.get().contents.take();
+                let _ = page.get().buffer.take();
 
                 // Remove from queue
                 unsafe {

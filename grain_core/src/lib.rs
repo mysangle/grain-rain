@@ -5,6 +5,7 @@ pub mod numeric;
 pub mod mvcc;
 pub mod io;
 pub mod schema;
+pub mod state_machine;
 pub mod storage;
 mod translate;
 pub mod types;

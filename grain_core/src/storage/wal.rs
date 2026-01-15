@@ -13,6 +13,7 @@ use crate::{
     Buffer, Completion, CompletionError, GrainError, IOContext, Result,
 };
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use std::{
     array,
     fmt::{self, Debug},
@@ -428,9 +429,30 @@ pub struct WalFileShared {
     pub transaction_count: AtomicU64,
     pub last_checksum: (u32, u32),
     pub file: Option<Arc<dyn File>>,
+    // read_locks[0]: 데이터베이스 직접 접근 제어 슬롯
+    // read_locks[1] 부터 read_locks[4] 까지: 프레임 번호 감시 슬롯
+    //   => 이 4개의 read lock 중 가장 작은 프레임 번호까지만 데이터베이스 파일로 옮길 수 있다.
+    //      그 이상의 프레임 번호는 아직 내용을 읽고 있는 reader가 있기 때문에 데이터베이스 파일로 옮길 수 없다.
     pub read_locks: [GrainRwLock; 5],
     pub write_lock: GrainRwLock,
+    // 캐시된 데이터의 유효성을 검증하기 위한 버전 번호
     pub epoch: AtomicU32,
+    pub frame_cache: Arc<SpinLock<FxHashMap<u64, Vec<u64>>>>,
+}
+
+impl fmt::Debug for WalFileShared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalFileShared")
+            .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .field("wal_header", &self.wal_header)
+            .field("min_frame", &self.min_frame)
+            .field("max_frame", &self.max_frame)
+            .field("nbackfills", &self.nbackfills)
+            .field("frame_cache", &self.frame_cache)
+            .field("last_checksum", &self.last_checksum)
+            // Excluding `file`, `read_locks`, and `write_lock`
+            .finish()
+    }
 }
 
 impl WalFileShared {
@@ -477,6 +499,7 @@ impl WalFileShared {
             read_locks,
             write_lock: GrainRwLock::new(),
             epoch: AtomicU32::new(0),
+            frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
         };
         Arc::new(RwLock::new(shared))
     }
@@ -515,4 +538,27 @@ impl WalFileShared {
     pub fn page_size(&self) -> u32 {
         self.wal_header.lock().page_size
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointResult {
+    /// number of frames in WAL that could have been backfilled
+    pub num_attempted: u64,
+    /// number of frames moved successfully from WAL to db file after checkpoint
+    pub num_backfilled: u64,
+    pub max_frame: u64,
+    /// In the case of everything backfilled, we need to hold the locks until the db
+    /// file is truncated.
+    maybe_guard: Option<CheckpointLocks>,
+    pub db_truncate_sent: bool,
+    pub db_sync_sent: bool,
+}
+
+#[derive(Clone, Debug)]
+/// To manage and ensure that no locks are leaked during checkpointing in
+/// the case of errors. It is held by the WalFile while checkpoint is ongoing
+/// then transferred to the CheckpointResult if necessary.
+enum CheckpointLocks {
+    Writer { ptr: Arc<RwLock<WalFileShared>> },
+    Read0 { ptr: Arc<RwLock<WalFileShared>> },
 }

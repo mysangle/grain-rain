@@ -7,10 +7,6 @@ use crate::{
     storage::{
         btree::{
             payload_overflow_threshold_max, payload_overflow_threshold_min,
-            offset::{
-                BTREE_CELL_CONTENT_AREA, BTREE_CELL_COUNT, BTREE_FIRST_FREEBLOCK,
-                BTREE_FRAGMENTED_BYTES_COUNT, BTREE_PAGE_TYPE, BTREE_RIGHTMOST_PTR,
-            },
         },
         buffer_pool::BufferPool,
         database::{DatabaseStorage, EncryptionOrChecksum},
@@ -22,6 +18,7 @@ use crate::{
 use pack1::{I32BE, U16BE, U32BE};
 use std::sync::Arc;
 use super::pager::PageRef;
+pub use super::pager::PageInner;
 
 /// The minimum size of a cell in bytes.
 pub const MINIMUM_CELL_SIZE: usize = 4;
@@ -183,6 +180,9 @@ impl Default for TextEncoding {
     }
 }
 
+/// WAL tag not set
+pub const TAG_UNSET: u64 = u64::MAX;
+
 pub const WAL_HEADER_SIZE: usize = 32;
 pub const WAL_FRAME_HEADER_SIZE: usize = 24;
 pub const WAL_MAGIC_LE: u32 = 0x377f0682;
@@ -205,126 +205,6 @@ pub struct WalHeader {
     pub salt_2: u32,
     pub checksum_1: u32,
     pub checksum_2:u32,
-}
-
-#[derive(Debug)]
-pub struct PageContent {
-    pub offset: usize,
-    pub buffer: Arc<Buffer>,
-    pub overflow_cells: Vec<OverflowCell>,
-}
-
-impl PageContent {
-    pub fn new(offset: usize, buffer: Arc<Buffer>) -> Self {
-        Self {
-            offset,
-            buffer,
-            overflow_cells: Vec::new(),
-        }
-    }
-
-    pub fn page_type(&self) -> PageType {
-        self.read_u8(BTREE_PAGE_TYPE).try_into().unwrap()
-    }
-
-    /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1 (self.offset).
-    /// Do not make this method public.
-    fn read_u8(&self, pos: usize) -> u8 {
-        let buf = self.as_ptr();
-        buf[self.offset + pos]
-    }
-
-    /// Read a u16 from the page content at the given offset, taking account the possible db header on page 1 (self.offset).
-    /// Do not make this method public.
-    fn read_u16(&self, pos: usize) -> u16 {
-        let buf = self.as_ptr();
-        u16::from_be_bytes([buf[self.offset + pos], buf[self.offset + pos + 1]])
-    }
-
-    pub fn write_page_type(&self, value: u8) {
-        self.write_u8(BTREE_PAGE_TYPE, value);
-    }
-
-    pub fn write_first_freeblock(&self, value: u16) {
-        self.write_u16(BTREE_FIRST_FREEBLOCK, value);
-    }
-
-    pub fn write_cell_count(&self, value: u16) {
-        self.write_u16(BTREE_CELL_COUNT, value);
-    }
-
-    pub fn write_cell_content_area(&self, value: usize) {
-        debug_assert!(value <= PageSize::MAX as usize);
-        let value = value as u16; // deliberate cast to u16 because 0 is interpreted as 65536
-        self.write_u16(BTREE_CELL_CONTENT_AREA, value);
-    }
-
-    pub fn write_fragmented_bytes_count(&self, value: u8) {
-        self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
-    }
-
-    pub fn write_rightmost_ptr(&self, value: u32) {
-        self.write_u32(BTREE_RIGHTMOST_PTR, value);
-    }
-
-    fn write_u8(&self, pos: usize, value: u8) {
-        tracing::trace!("write_u8(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset + pos] = value;
-    }
-
-    fn write_u16(&self, pos: usize, value: u16) {
-        tracing::trace!("write_u16(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset + pos..self.offset + pos + 2].copy_from_slice(&value.to_be_bytes());
-    }
-
-    fn write_u32(&self, pos: usize, value: u32) {
-        tracing::trace!("write_u32(pos={}, value={})", pos, value);
-        let buf = self.as_ptr();
-        buf[self.offset + pos..self.offset + pos + 4].copy_from_slice(&value.to_be_bytes());
-    }
-
-    pub fn as_ptr(&self) -> &mut [u8] {
-        self.buffer.as_mut_slice()
-    }
-
-    pub fn write_database_header(&self, header: &DatabaseHeader) {
-        let buf = self.as_ptr();
-        buf[0..DatabaseHeader::SIZE].copy_from_slice(bytemuck::bytes_of(header));
-    }
-
-    /// The number of cells on the page.
-    pub fn cell_count(&self) -> usize {
-        self.read_u16(BTREE_CELL_COUNT) as usize
-    }
-
-    pub fn cell_get(&self, idx: usize, usable_size: usize) -> Result<BTreeCell> {
-        tracing::trace!("cell_get(idx={})", idx);
-        let buf = self.as_ptr();
-
-        let ncells = self.cell_count();
-        assert!(
-            idx < ncells,
-            "cell_get: idx out of bounds: idx={idx}, ncells={ncells}"
-        );
-        let cell_pointer_array_start = self.header_size();
-        let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
-        let cell_pointer = self.read_u16(cell_pointer) as usize;
-
-        // SAFETY: this buffer is valid as long as the page is alive. We could store the page in the cell and do some lifetime magic
-        // but that is extra memory for no reason at all. Just be careful like in the old times :).
-        let static_buf: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(buf) };
-        read_btree_cell(static_buf, self, cell_pointer, usable_size)
-    }
-
-    /// The size of the page header in bytes.
-    /// 8 bytes for leaf pages, 12 bytes for interior pages (due to storing rightmost child pointer)
-    pub fn header_size(&self) -> usize {
-        let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
-        (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
-            + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -450,21 +330,16 @@ pub fn begin_write_btree_page(pager: &Pager, page: &PageRef) -> Result<Completio
 
     let page_id = page.get().id;
     tracing::trace!("begin_write_btree_page(page_id={})", page_id);
-    let buffer = {
-        let contents = page.get_contents();
-        contents.buffer.clone()
-    };
 
-    // 파일에 내용을 다 쓰고 나면 호출되는 콜백함수
+    let buffer = page.get().buffer.clone().expect("buffer not loaded");
+    let buf_len = buffer.len();
+
     let write_complete = {
-        let buf_copy = buffer.clone();
         Box::new(move |res: Result<i32, CompletionError>| {
             let Ok(bytes_written) = res else {
                 return;
             };
             tracing::trace!("finish_write_btree_page");
-            let buf_copy = buf_copy.clone();
-            let buf_len = buf_copy.len();
 
             page_finish.clear_dirty();
             assert!(
@@ -475,7 +350,7 @@ pub fn begin_write_btree_page(pager: &Pager, page: &PageRef) -> Result<Completio
     };
     let c = Completion::new_write(write_complete);
     let io_ctx = pager.io_ctx.read();
-    page_source.write_page(page_id, buffer.clone(), &io_ctx, c)
+    page_source.write_page(page_id, buffer, &io_ctx, c)
 }
 
 pub fn begin_read_page(
@@ -488,38 +363,45 @@ pub fn begin_read_page(
 ) -> Result<Completion> {
     tracing::trace!("begin_read_btree_page(page_idx = {})", page_idx);
     let buf = buffer_pool.get_page();
+    #[allow(clippy::arc_with_non_send_sync)]
     let buf = Arc::new(buf);
     let complete = Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
-        let Ok((mut buf, bytes_read)) = res else {
+        let Ok((buf, bytes_read)) = res else {
             page.clear_locked();
             return;
         };
         let buf_len = buf.len();
-        assert!(
-            (allow_empty_read && bytes_read == 0) || bytes_read == buf_len as i32,
-            "read({bytes_read}) != expected({buf_len})"
-        );
-        let page = page.clone();
+        // Handle truncated database files: if we read fewer bytes than expected
+        // (and it's not an intentional empty read), the database is corrupt.
         if bytes_read == 0 {
-            buf = Arc::new(Buffer::new_temporary(0));
+            if !allow_empty_read {
+                assert!(
+                    false,
+                    "read returned 0 bytes but empty reads are not allowed"
+                );
+            }
+        } else if bytes_read != buf_len as i32 {
+            panic!(
+                "database disk image is malformed: read {bytes_read} bytes but expected {buf_len}",
+            );
         }
-        finish_read_page(page_idx, buf, page.clone());
+        let page = page.clone();
+        let buffer = if bytes_read == 0 {
+            Arc::new(Buffer::new_temporary(0))
+        } else {
+            buf
+        };
+        finish_read_page(page_idx, buffer, page.clone());
     });
     let c = Completion::new_read(buf, complete);
     db_file.read_page(page_idx, io_ctx, c)
 }
 
-pub fn finish_read_page(page_idx: usize, buffer_ref: Arc<Buffer>, page: PageRef) {
+pub fn finish_read_page(page_idx: usize, buffer: Arc<Buffer>, page: PageRef) {
     tracing::trace!("finish_read_page(page_idx = {page_idx})");
-    let pos = if page_idx == DatabaseHeader::PAGE_ID {
-        // page 1은 데이터베이스 헤더를 앞에 포함하고 있다.
-        DatabaseHeader::SIZE
-    } else {
-        0
-    };
-    let inner = PageContent::new(pos, buffer_ref.clone());
     {
-        page.get().contents.replace(inner);
+        let inner = page.get();
+        inner.buffer = Some(buffer);
         page.clear_locked();
         page.set_loaded();
         // we set the wal tag only when reading page from log, or in allocate_page,
@@ -774,7 +656,7 @@ pub struct IndexLeafCell {
 /// buffer input "page" is static because we want the cell to point to the data in the page in case it has any payload.
 pub fn read_btree_cell(
     page: &'static [u8],
-    page_content: &PageContent,
+    page_content: &PageInner,
     pos: usize,
     usable_size: usize,
 ) -> Result<BTreeCell> {
@@ -894,4 +776,9 @@ pub fn payload_overflows(
         space_left = payload_overflow_threshold_min;
     }
     (true, space_left + 4)
+}
+
+#[inline]
+pub fn read_u32(buf: &[u8], pos: usize) -> u32 {
+    u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
 }

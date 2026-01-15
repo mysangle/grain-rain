@@ -5,7 +5,9 @@ use crate::{
         persistent_storage::Storage,
     },
     schema::Table,
+    state_machine::{StateMachine, StateTransition, TransitionResult},
     storage::{
+        btree::BTreeCursor,
         sqlite3_ondisk::DatabaseHeader,
         wal::GrainRwLock,
     },
@@ -13,14 +15,18 @@ use crate::{
     Connection, GrainError, IOExt, Result, Pager,
 };
 use crossbeam_skiplist::{SkipMap, SkipSet};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
+    marker::PhantomData,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Arc,
     },
 };
+
+pub mod checkpoint_state_machine;
+pub use checkpoint_state_machine::{CheckpointState, CheckpointStateMachine};
 
 const NO_EXCLUSIVE_TX: u64 = 0;
 pub const SQLITE_SCHEMA_MVCC_TABLE_ID: MVTableId = MVTableId(-1);
@@ -477,11 +483,6 @@ impl std::fmt::Display for Transaction {
 
         write!(f, "] }}")
     }
-}
-
-#[derive(Debug)]
-struct CommitCoordinator {
-    pager_commit_lock: Arc<GrainRwLock>,
 }
 
 /// 테이블에 대한 행 ID(row ID) 할당을 관리
@@ -1190,6 +1191,31 @@ impl<Clock: LogicalClock> MvStore<Clock> {
             allocator
         }
     }
+
+    /// Commits a transaction with the specified transaction ID.
+    ///
+    /// This function commits the changes made within the specified transaction and finalizes the
+    /// transaction. Once a transaction has been committed, all changes made within the transaction
+    /// are visible to other transactions that access the same data.
+    ///
+    /// # Arguments
+    ///
+    /// * `tx_id` - The ID of the transaction to commit.
+    pub fn commit_tx(
+        &self,
+        tx_id: TxID,
+        connection: &Arc<Connection>,
+    ) -> Result<StateMachine<CommitStateMachine<Clock>>> {
+        let state_machine: StateMachine<CommitStateMachine<Clock>> =
+            StateMachine::<CommitStateMachine<Clock>>::new(CommitStateMachine::new(
+                CommitState::Initial,
+                tx_id,
+                connection.clone(),
+                self.commit_coordinator.clone(),
+                self.global_header.clone(),
+            ));
+        Ok(state_machine)
+    }
 }
 
 /// 쓰기-쓰기 충돌
@@ -1217,5 +1243,176 @@ pub(crate) fn is_write_write_conflict(
         // 2.6. Updating a Version.
         Some(TxTimestampOrID::Timestamp(_)) => true,
         None => false,
+    }
+}
+
+/// A log record contains all the versions inserted and deleted by a transaction.
+#[derive(Clone, Debug)]
+pub struct LogRecord {
+    pub(crate) tx_timestamp: TxID,
+    pub row_versions: Vec<RowVersion>,
+}
+
+impl LogRecord {
+    fn new(tx_timestamp: TxID) -> Self {
+        Self {
+            tx_timestamp,
+            row_versions: Vec::new(),
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum CommitState<Clock: LogicalClock> {
+    Initial,
+    Commit {
+        end_ts: u64,
+    },
+    BeginCommitLogicalLog {
+        end_ts: u64,
+        log_record: LogRecord,
+    },
+    EndCommitLogicalLog {
+        end_ts: u64,
+    },
+    SyncLogicalLog {
+        end_ts: u64,
+    },
+    Checkpoint {
+        // TODO: if and when we transform this code to async we won't be needing this explicit state machine nor
+        // the mutex
+        state_machine: Mutex<StateMachine<CheckpointStateMachine<Clock>>>,
+    },
+    CommitEnd {
+        end_ts: u64,
+    },
+}
+
+#[derive(Debug)]
+pub enum WriteRowState {
+    Initial,
+    Seek,
+    Insert,
+    /// Move to the next record in order to leave the cursor in the next position, this is used for inserting multiple rows for optimizations.
+    Next,
+}
+
+#[derive(Debug)]
+struct CommitCoordinator {
+    pager_commit_lock: Arc<GrainRwLock>,
+}
+
+pub struct CommitStateMachine<Clock: LogicalClock> {
+    state: CommitState<Clock>,
+    is_finalized: bool,
+    did_commit_schema_change: bool,
+    tx_id: TxID,
+    connection: Arc<Connection>,
+    /// Write set sorted by table id and row id
+    write_set: Vec<RowID>,
+    commit_coordinator: Arc<CommitCoordinator>,
+    header: Arc<RwLock<Option<DatabaseHeader>>>,
+    pager: Arc<Pager>,
+    _phantom: PhantomData<Clock>,
+}
+
+impl<Clock: LogicalClock> StateTransition for CommitStateMachine<Clock> {
+    type Context = Arc<MvStore<Clock>>;
+    type SMResult = ();
+
+    fn step(&mut self, mvcc_store: &Self::Context) -> Result<TransitionResult<Self::SMResult>> {
+
+    }
+
+    fn finalize(&mut self, _context: &Self::Context) -> Result<()> {
+        self.is_finalized = true;
+        Ok(())
+    }
+
+    fn is_finalized(&self) -> bool {
+        self.is_finalized
+    }
+}
+
+impl<Clock: LogicalClock> CommitStateMachine<Clock> {
+    fn new(
+        state: CommitState<Clock>,
+        tx_id: TxID,
+        connection: Arc<Connection>,
+        commit_coordinator: Arc<CommitCoordinator>,
+        header: Arc<RwLock<Option<DatabaseHeader>>>,
+    ) -> Self {
+        let pager = connection.pager.load().clone();
+        Self {
+            state,
+            is_finalized: false,
+            did_commit_schema_change: false,
+            tx_id,
+            connection,
+            write_set: Vec::new(),
+            commit_coordinator,
+            pager,
+            header,
+            _phantom: PhantomData,
+        }
+    }
+}
+
+pub struct WriteRowStateMachine {
+    state: WriteRowState,
+    is_finalized: bool,
+    row: Row,
+    record: Option<ImmutableRecord>,
+    cursor: Arc<RwLock<BTreeCursor>>,
+    requires_seek: bool,
+}
+
+impl StateTransition for WriteRowStateMachine {
+    type Context = ();
+    type SMResult = ();
+
+    fn step(&mut self, _context: &Self::Context) -> Result<TransitionResult<Self::SMResult>> {
+
+    }
+
+    fn finalize(&mut self, _context: &Self::Context) -> Result<()> {
+        self.is_finalized = true;
+        Ok(())
+    }
+
+    fn is_finalized(&self) -> bool {
+        self.is_finalized
+    }
+}
+
+#[derive(Debug)]
+pub enum DeleteRowState {
+    Initial,
+    Seek,
+    Delete,
+}
+
+pub struct DeleteRowStateMachine {
+    state: DeleteRowState,
+    is_finalized: bool,
+    rowid: RowID,
+    cursor: Arc<RwLock<BTreeCursor>>,
+}
+
+impl StateTransition for DeleteRowStateMachine {
+    type Context = ();
+    type SMResult = ();
+
+    fn step(&mut self, _context: &Self::Context) -> Result<TransitionResult<Self::SMResult>> {
+
+    }
+
+    fn finalize(&mut self, _context: &Self::Context) -> Result<()> {
+        self.is_finalized = true;
+        Ok(())
+    }
+
+    fn is_finalized(&self) -> bool {
+        self.is_finalized
     }
 }
